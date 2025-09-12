@@ -6,43 +6,130 @@ interface Expense {
   date: string;
 }
 
+import { getDatabase } from './database';
+
 class ExpenseManager {
-  private expenses: Expense[] = [];
+  private currentUserId = 'default-user';
+  private currentUserName = 'Guest';
 
-  addExpense(amount: number, category: string, description: string): Expense {
-    const expense: Expense = {
-      id: Date.now().toString(),
-      amount,
-      category,
-      description,
-      date: new Date().toISOString()
-    };
-    this.expenses.push(expense);
-    return expense;
+  async registerUser(name: string): Promise<string> {
+    const db = await getDatabase();
+    const existingUser = await db.findUserByName(name);
+    
+    if (existingUser) {
+      this.currentUserId = existingUser.userId;
+      this.currentUserName = existingUser.name;
+      return `Chào mừng trở lại, ${name}! Số dư hiện tại: ${existingUser.balance.toLocaleString('vi-VN')}đ`;
+    }
+    
+    const newUser = await db.registerUser(name);
+    this.currentUserId = newUser.userId;
+    this.currentUserName = newUser.name;
+    return `Đã tạo tài khoản cho ${name}. Hãy nạp tiền để bắt đầu quản lý chi tiêu!`;
   }
 
-  getExpenses(): Expense[] {
-    return this.expenses;
+  getCurrentUser(): string {
+    return `Người dùng hiện tại: ${this.currentUserName} (ID: ${this.currentUserId})`;
   }
 
-  getTotalByCategory(): Record<string, number> {
-    return this.expenses.reduce((acc, expense) => {
+  async addIncome(amount: number): Promise<string> {
+    const db = await getDatabase();
+    let user = await db.getUser(this.currentUserId);
+    
+    if (!user) {
+      user = await db.createUser(this.currentUserId, 'Default User');
+    }
+    
+    await db.updateBalance(this.currentUserId, amount);
+    user = await db.getUser(this.currentUserId);
+    return `Đã thêm ${amount.toLocaleString('vi-VN')}đ vào tài khoản. Số dư hiện tại: ${user!.balance.toLocaleString('vi-VN')}đ`;
+  }
+
+  async getBalance(): Promise<string> {
+    const db = await getDatabase();
+    const user = await db.getUser(this.currentUserId);
+    return `Số dư hiện tại: ${(user?.balance || 0).toLocaleString('vi-VN')}đ`;
+  }
+
+  async addExpense(amount: number, category: string, description: string): Promise<string> {
+    const db = await getDatabase();
+    let user = await db.getUser(this.currentUserId);
+    
+    if (!user) {
+      user = await db.createUser(this.currentUserId, 'Default User');
+    }
+    
+    if (amount > user.balance) {
+      throw new Error('Không đủ tiền trong tài khoản!');
+    }
+    
+    await db.addExpense(this.currentUserId, amount, category, description);
+    user = await db.getUser(this.currentUserId);
+    return `Đã thêm chi tiêu: ${description} - ${amount.toLocaleString('vi-VN')}đ. Số dư còn lại: ${user!.balance.toLocaleString('vi-VN')}đ`;
+  }
+
+  async getExpenses(): Promise<string> {
+    const db = await getDatabase();
+    const expenses = await db.getExpenses(this.currentUserId);
+    
+    if (expenses.length === 0) {
+      return 'Chưa có chi tiêu nào';
+    }
+    
+    return expenses.map(e => 
+      `${e.date.toISOString().split('T')[0]} - ${e.category}: ${e.description} - ${e.amount.toLocaleString('vi-VN')}đ`
+    ).join('\n');
+  }
+
+  async getSummary(): Promise<string> {
+    const db = await getDatabase();
+    const user = await db.getUser(this.currentUserId);
+    const monthlyExpenses = await db.getMonthlyExpenses(this.currentUserId);
+    
+    const summary = monthlyExpenses.reduce((acc, expense) => {
       acc[expense.category] = (acc[expense.category] || 0) + expense.amount;
       return acc;
     }, {} as Record<string, number>);
-  }
-
-  getMonthlyTotal(): number {
-    const currentMonth = new Date().getMonth();
-    return this.expenses
-      .filter(e => new Date(e.date).getMonth() === currentMonth)
-      .reduce((sum, e) => sum + e.amount, 0);
+    
+    const monthlyTotal = monthlyExpenses.reduce((sum, e) => sum + e.amount, 0);
+    const summaryText = Object.entries(summary)
+      .map(([cat, total]) => `${cat}: ${total.toLocaleString('vi-VN')}đ`)
+      .join('\n');
+    
+    return `Số dư hiện tại: ${(user?.balance || 0).toLocaleString('vi-VN')}đ\nTổng chi tiêu tháng này: ${monthlyTotal.toLocaleString('vi-VN')}đ\n\nTheo danh mục:\n${summaryText}`;
   }
 }
 
 export const expenseManager = new ExpenseManager();
 
 export const mcpTools = [
+  {
+    name: 'register_user',
+    description: 'Đăng ký hoặc đăng nhập người dùng. Sử dụng khi người dùng nói "tôi là", "tên tôi", "đăng ký", "đăng nhập"',
+    parameters: {
+      type: 'object',
+      properties: {
+        name: { type: 'string', description: 'Tên người dùng' }
+      },
+      required: ['name']
+    }
+  },
+  {
+    name: 'get_current_user',
+    description: 'Xem thông tin người dùng hiện tại',
+    parameters: { type: 'object', properties: {} }
+  },
+  {
+    name: 'add_income',
+    description: 'Nạp tiền vào tài khoản. Sử dụng khi người dùng nói "nạp tiền", "thêm tiền", "có tiền", "được tiền", "lương", "thu nhập"',
+    parameters: {
+      type: 'object',
+      properties: {
+        amount: { type: 'number', description: 'Số tiền cần nạp vào tài khoản (VND)' }
+      },
+      required: ['amount']
+    }
+  },
   {
     name: 'add_expense',
     description: 'Thêm khoản chi tiêu mới',
@@ -56,6 +143,11 @@ export const mcpTools = [
       required: ['amount', 'category', 'description']
     }
   },
+  { 
+    name: 'get_balance',
+    description: 'Xem số dư hiện tại',
+    parameters: { type: 'object', properties: {} }
+  },
   {
     name: 'get_expenses',
     description: 'Xem danh sách chi tiêu',
@@ -68,25 +160,36 @@ export const mcpTools = [
   }
 ];
 
-export function executeTool(name: string, args: any): string {
+export async function executeTool(name: string, args: Record<string, unknown>): Promise<string> {
   switch (name) {
+    case 'register_user':
+      return await expenseManager.registerUser(args.name as string);
+
+    case 'get_current_user':
+      return expenseManager.getCurrentUser();
+
+    case 'add_income':
+      return await expenseManager.addIncome(args.amount as number);
+
     case 'add_expense':
-      const expense = expenseManager.addExpense(args.amount, args.category, args.description);
-      return `Đã thêm chi tiêu: ${expense.description} - ${expense.amount.toLocaleString('vi-VN')}đ`;
+      try {
+        return await expenseManager.addExpense(
+          args.amount as number,
+          args.category as string,
+          args.description as string
+        );
+      } catch (error) {
+        return error instanceof Error ? error.message : 'Lỗi không xác định';
+      }
+
+    case 'get_balance':
+      return await expenseManager.getBalance();
 
     case 'get_expenses':
-      const expenses = expenseManager.getExpenses();
-      return expenses.map(e => 
-        `${e.date.split('T')[0]} - ${e.category}: ${e.description} - ${e.amount.toLocaleString('vi-VN')}đ`
-      ).join('\n') || 'Chưa có chi tiêu nào';
+      return await expenseManager.getExpenses();
 
     case 'get_summary':
-      const summary = expenseManager.getTotalByCategory();
-      const monthlyTotal = expenseManager.getMonthlyTotal();
-      const summaryText = Object.entries(summary)
-        .map(([cat, total]) => `${cat}: ${total.toLocaleString('vi-VN')}đ`)
-        .join('\n');
-      return `Tổng chi tiêu tháng này: ${monthlyTotal.toLocaleString('vi-VN')}đ\n\nTheo danh mục:\n${summaryText}`;
+      return await expenseManager.getSummary();
 
     default:
       throw new Error(`Unknown tool: ${name}`);
